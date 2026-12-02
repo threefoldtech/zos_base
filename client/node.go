@@ -115,6 +115,10 @@ type TransferItem struct {
 	// Size is the volume size to (re)create on the target for a rootfs volume
 	// download; ignored for uploads and for zmount downloads.
 	Size gridtypes.Unit `json:"size,omitempty"`
+	// Compression encodes the bytes on the wire: empty sends them as they are,
+	// "zstd" compresses them. A node without it ignores the field and sends
+	// them as they are, so a reader should check for zstd's magic bytes.
+	Compression string `json:"compression,omitempty"`
 }
 
 // DeploymentTransfer asks the (old) node to upload the persistent bytes of the

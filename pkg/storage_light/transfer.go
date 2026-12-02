@@ -53,3 +53,60 @@ func (s *Module) VolumeDownload(name string, size gridtypes.Unit, url string) er
 	log.Info().Str("name", name).Str("path", vol.Path).Msg("downloading volume")
 	return storagetransfer.DownloadDir(vol.Path, url)
 }
+
+// DiskUploadCompressed is DiskUpload with the bytes encoded as `compression`
+// names ("" sends them as they are, "zstd" compresses them).
+func (s *Module) DiskUploadCompressed(id string, url string, compression string) error {
+	c, err := storagetransfer.ParseCompression(compression)
+	if err != nil {
+		return err
+	}
+	disk, err := s.DiskLookup(id)
+	if err != nil {
+		return errors.Wrapf(err, "failed to lookup disk '%s'", id)
+	}
+	log.Info().Str("id", id).Str("path", disk.Path).Str("compression", compression).Msg("uploading disk")
+	return storagetransfer.UploadFileCompressed(disk.Path, url, c)
+}
+
+// DiskDownloadCompressed is DiskDownload of bytes encoded as `compression` names.
+func (s *Module) DiskDownloadCompressed(id string, url string, compression string) error {
+	c, err := storagetransfer.ParseCompression(compression)
+	if err != nil {
+		return err
+	}
+	disk, err := s.DiskLookup(id)
+	if err != nil {
+		return errors.Wrapf(err, "failed to lookup disk '%s'", id)
+	}
+	log.Info().Str("id", id).Str("path", disk.Path).Str("compression", compression).Msg("downloading disk")
+	return storagetransfer.DownloadToFileCompressed(disk.Path, url, c)
+}
+
+// VolumeUploadCompressed is VolumeUpload with the tar encoded as `compression` names.
+func (s *Module) VolumeUploadCompressed(name string, url string, compression string) error {
+	c, err := storagetransfer.ParseCompression(compression)
+	if err != nil {
+		return err
+	}
+	vol, err := s.VolumeLookup(name)
+	if err != nil {
+		return errors.Wrapf(err, "failed to lookup volume '%s'", name)
+	}
+	log.Info().Str("name", name).Str("path", vol.Path).Str("compression", compression).Msg("uploading volume")
+	return storagetransfer.UploadDirCompressed(vol.Path, url, c)
+}
+
+// VolumeDownloadCompressed is VolumeDownload of a tar encoded as `compression` names.
+func (s *Module) VolumeDownloadCompressed(name string, size gridtypes.Unit, url string, compression string) error {
+	c, err := storagetransfer.ParseCompression(compression)
+	if err != nil {
+		return err
+	}
+	vol, err := s.VolumeCreate(name, size)
+	if err != nil {
+		return errors.Wrapf(err, "failed to create volume '%s'", name)
+	}
+	log.Info().Str("name", name).Str("path", vol.Path).Str("compression", compression).Msg("downloading volume")
+	return storagetransfer.DownloadDirCompressed(vol.Path, url, c)
+}

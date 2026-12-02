@@ -473,3 +473,63 @@ func (s *StorageModuleStub) VolumeUpload(ctx context.Context, arg0 string, arg1 
 	}
 	return
 }
+
+func (s *StorageModuleStub) DiskDownloadCompressed(ctx context.Context, arg0 string, arg1 string, arg2 string) (ret0 error) {
+	args := []interface{}{arg0, arg1, arg2}
+	result, err := s.client.RequestContext(ctx, s.module, s.object, "DiskDownloadCompressed", args...)
+	if err != nil {
+		panic(err)
+	}
+	result.PanicOnError()
+	ret0 = result.CallError()
+	loader := zbus.Loader{}
+	if err := result.Unmarshal(&loader); err != nil {
+		panic(err)
+	}
+	return
+}
+
+func (s *StorageModuleStub) DiskUploadCompressed(ctx context.Context, arg0 string, arg1 string, arg2 string) (ret0 error) {
+	args := []interface{}{arg0, arg1, arg2}
+	result, err := s.client.RequestContext(ctx, s.module, s.object, "DiskUploadCompressed", args...)
+	if err != nil {
+		panic(err)
+	}
+	result.PanicOnError()
+	ret0 = result.CallError()
+	loader := zbus.Loader{}
+	if err := result.Unmarshal(&loader); err != nil {
+		panic(err)
+	}
+	return
+}
+
+func (s *StorageModuleStub) VolumeDownloadCompressed(ctx context.Context, arg0 string, arg1 gridtypes.Unit, arg2 string, arg3 string) (ret0 error) {
+	args := []interface{}{arg0, arg1, arg2, arg3}
+	result, err := s.client.RequestContext(ctx, s.module, s.object, "VolumeDownloadCompressed", args...)
+	if err != nil {
+		panic(err)
+	}
+	result.PanicOnError()
+	ret0 = result.CallError()
+	loader := zbus.Loader{}
+	if err := result.Unmarshal(&loader); err != nil {
+		panic(err)
+	}
+	return
+}
+
+func (s *StorageModuleStub) VolumeUploadCompressed(ctx context.Context, arg0 string, arg1 string, arg2 string) (ret0 error) {
+	args := []interface{}{arg0, arg1, arg2}
+	result, err := s.client.RequestContext(ctx, s.module, s.object, "VolumeUploadCompressed", args...)
+	if err != nil {
+		panic(err)
+	}
+	result.PanicOnError()
+	ret0 = result.CallError()
+	loader := zbus.Loader{}
+	if err := result.Unmarshal(&loader); err != nil {
+		panic(err)
+	}
+	return
+}
