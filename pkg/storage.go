@@ -161,6 +161,14 @@ type StorageModule interface {
 	// VolumeDownload ensures a subvolume `name` of `size` exists then extracts the tar from url into it
 	VolumeDownload(name string, size gridtypes.Unit, url string) error
 
+	// The same four, with the bytes encoded as `compression` names: "" sends
+	// them as they are, "zstd" compresses them (a zmount disk is sent whole,
+	// unused space included, so compressing it shrinks the upload many times).
+	DiskUploadCompressed(id string, url string, compression string) error
+	DiskDownloadCompressed(id string, url string, compression string) error
+	VolumeUploadCompressed(name string, url string, compression string) error
+	VolumeDownloadCompressed(name string, size gridtypes.Unit, url string, compression string) error
+
 	// Device management
 
 	//Devices list all "allocated" devices

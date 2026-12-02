@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog/log"
 	gridtypes "github.com/threefoldtech/zos_base/pkg/gridtypes"
 	"github.com/threefoldtech/zos_base/pkg/gridtypes/zos"
+	"github.com/threefoldtech/zos_base/pkg/storagetransfer"
 	"github.com/threefoldtech/zos_sdk_go/rmb-sdk-go/peer"
 )
 
@@ -32,6 +33,10 @@ type transferItem struct {
 	// Size is the volume size to (re)create on the target for a rootfs volume
 	// download; ignored for uploads and for zmount downloads.
 	Size gridtypes.Unit `json:"size,omitempty"`
+	// Compression encodes the bytes on the wire: empty (the default) sends them
+	// as they are, "zstd" compresses them. A zmount disk is sent whole, unused
+	// space included, so a mostly empty disk shrinks many times.
+	Compression string `json:"compression,omitempty"`
 }
 
 func (g *ZosAPI) deploymentDeployHandler(ctx context.Context, payload []byte) (interface{}, error) {
@@ -276,6 +281,8 @@ type transferJob struct {
 	id   string
 	url  string
 	size gridtypes.Unit
+	// compression is the item's Compression, checked by resolveTransferJobs
+	compression string
 }
 
 // resolveTransferJobs maps requested items to workloads in the deployment and
@@ -292,12 +299,16 @@ func resolveTransferJobs(dl *gridtypes.Deployment, items []transferItem) ([]tran
 		default:
 			return nil, fmt.Errorf("workload %q of type %q is not transferable", it.WorkloadName, wl.Type)
 		}
+		if _, err := storagetransfer.ParseCompression(it.Compression); err != nil {
+			return nil, fmt.Errorf("workload %q: %w", it.WorkloadName, err)
+		}
 		jobs = append(jobs, transferJob{
-			name: it.WorkloadName,
-			typ:  wl.Type,
-			id:   wl.ID.String(),
-			url:  it.URL,
-			size: it.Size,
+			name:        it.WorkloadName,
+			typ:         wl.Type,
+			id:          wl.ID.String(),
+			url:         it.URL,
+			size:        it.Size,
+			compression: it.Compression,
 		})
 	}
 	return jobs, nil
@@ -311,9 +322,9 @@ func (g *ZosAPI) runUploads(contractID uint64, jobs []transferJob) {
 		var err error
 		switch j.typ {
 		case zos.ZMountType:
-			err = g.storageStub.DiskUpload(ctx, j.id, j.url)
+			err = g.storageStub.DiskUploadCompressed(ctx, j.id, j.url, j.compression)
 		default: // zmachine (light) rootfs
-			err = g.storageStub.VolumeUpload(ctx, rootfsVolumePrefix+j.id, j.url)
+			err = g.storageStub.VolumeUploadCompressed(ctx, rootfsVolumePrefix+j.id, j.url, j.compression)
 		}
 		if err != nil {
 			log.Error().Err(err).Uint64("contract", contractID).Str("workload", string(j.name)).
@@ -337,10 +348,10 @@ func (g *ZosAPI) runDownloads(twin uint32, contractID uint64, jobs []transferJob
 		case zos.ZMountType:
 			// the disk is created by the async prepare; wait for it before writing
 			if err = g.waitWorkloadProvisioned(ctx, j.id); err == nil {
-				err = g.storageStub.DiskDownload(ctx, j.id, j.url)
+				err = g.storageStub.DiskDownloadCompressed(ctx, j.id, j.url, j.compression)
 			}
 		default: // zmachine (light) rootfs; VolumeDownload creates the volume
-			err = g.storageStub.VolumeDownload(ctx, rootfsVolumePrefix+j.id, j.size, j.url)
+			err = g.storageStub.VolumeDownloadCompressed(ctx, rootfsVolumePrefix+j.id, j.size, j.url, j.compression)
 		}
 		if err != nil {
 			log.Error().Err(err).Uint64("contract", contractID).Str("workload", string(j.name)).
