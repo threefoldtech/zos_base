@@ -169,6 +169,14 @@ type StorageModule interface {
 	VolumeUploadCompressed(name string, url string, compression string) error
 	VolumeDownloadCompressed(name string, size gridtypes.Unit, url string, compression string) error
 
+	// Live transfer of a vdisk: DiskLiveUpload snapshots it (an instant reflink
+	// copy) and uploads the snapshot while the VM runs; DiskDeltaUpload, with
+	// the VM paused, uploads only what changed since and drops the snapshot;
+	// DiskLiveDrop drops a snapshot whose transfer is not going on.
+	DiskLiveUpload(id string, url string, compression string) error
+	DiskDeltaUpload(id string, url string, compression string) error
+	DiskLiveDrop(id string) error
+
 	// Device management
 
 	//Devices list all "allocated" devices

@@ -52,6 +52,8 @@ func (g *ZosAPI) SetupRoutes(router *peer.Router) {
 	deployment.WithHandler("list", g.deploymentListHandler)
 	deployment.WithHandler("changes", g.deploymentChangesHandler)
 	deployment.WithHandler("transfer", g.deploymentTransferHandler)
+	deployment.WithHandler("transfer_delta", g.deploymentTransferDeltaHandler)
+	deployment.WithHandler("transfer_cancel", g.deploymentTransferCancelHandler)
 	deployment.WithHandler("prepare", g.deploymentPrepareHandler)
 	deployment.WithHandler("start", g.deploymentStartHandler)
 

@@ -14,6 +14,7 @@ import (
 	log "github.com/rs/zerolog/log"
 	"github.com/threefoldtech/zos_base/pkg"
 	"github.com/threefoldtech/zos_base/pkg/gridtypes"
+	"github.com/threefoldtech/zos_base/pkg/storagetransfer"
 )
 
 const (
@@ -268,6 +269,10 @@ func (s *Module) DiskDelete(name string) error {
 	}
 
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	// and a live snapshot of it, from a transfer that did not finish
+	if err := storagetransfer.DropSnapshot(path); err != nil {
 		return err
 	}
 
