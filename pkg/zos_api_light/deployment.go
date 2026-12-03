@@ -145,6 +145,10 @@ func (g *ZosAPI) deploymentTransferHandler(ctx context.Context, payload []byte) 
 	var args struct {
 		ContractID uint64         `json:"contract_id"`
 		Uploads    []transferItem `json:"uploads"`
+		// Live: copy the zmount disks while the VM keeps running, from an instant
+		// snapshot of each; transfer_delta then sends what changed since, with
+		// the VM paused. Disks only: a VM's rootfs goes with transfer_delta.
+		Live bool `json:"live,omitempty"`
 	}
 	if err := json.Unmarshal(payload, &args); err != nil {
 		return nil, err
@@ -171,18 +175,113 @@ func (g *ZosAPI) deploymentTransferHandler(ctx context.Context, payload []byte) 
 		return nil, err
 	}
 
-	// freeze the source VM(s) so disks/rootfs are quiescent while copied
-	if err := g.provisionStub.PauseDeployment(ctx, twin, args.ContractID); err != nil {
+	mode := uploadFull
+	if args.Live {
+		// the VM keeps running: its disks are copied from snapshots
+		for _, j := range jobs {
+			if j.typ != zos.ZMountType {
+				return nil, fmt.Errorf("live transfer: workload %q is not a zmount disk (a VM's rootfs goes with transfer_delta)", j.name)
+			}
+		}
+		mode = uploadLive
+	} else if err := g.provisionStub.PauseDeployment(ctx, twin, args.ContractID); err != nil {
+		// freeze the source VM(s) so disks/rootfs are quiescent while copied
 		return nil, fmt.Errorf("failed to pause deployment before transfer: %w", err)
 	}
 
 	// uploads take minutes — far longer than the RMB response window — so run them
 	// in the background (detached from the request ctx) and report progress via
 	// logs. Completion is observable by the objects appearing at the target URLs.
-	go g.runUploads(args.ContractID, jobs)
+	go g.runUploads(args.ContractID, jobs, mode)
 
 	return map[string]interface{}{"status": "started", "uploads": len(jobs)}, nil
 }
+
+// deploymentTransferDeltaHandler ends a live transfer: it pauses the VM(s), then
+// uploads, for each zmount disk, only what changed since its live snapshot (a
+// delta; the snapshot is dropped after), and for a zmachine its whole rootfs.
+// Like transfer, the uploads run detached and show by their objects appearing.
+func (g *ZosAPI) deploymentTransferDeltaHandler(ctx context.Context, payload []byte) (interface{}, error) {
+	var args struct {
+		ContractID uint64         `json:"contract_id"`
+		Uploads    []transferItem `json:"uploads"`
+	}
+	if err := json.Unmarshal(payload, &args); err != nil {
+		return nil, err
+	}
+	twin, err := g.ownerOfContract(ctx, args.ContractID)
+	if err != nil {
+		return nil, err
+	}
+	if err := g.authorizeMigration(ctx, twin); err != nil {
+		return nil, err
+	}
+	deployment, err := g.provisionStub.Get(ctx, twin, args.ContractID)
+	if err != nil {
+		return nil, err
+	}
+	jobs, err := resolveTransferJobs(&deployment, args.Uploads)
+	if err != nil {
+		return nil, err
+	}
+	if err := g.provisionStub.PauseDeployment(ctx, twin, args.ContractID); err != nil {
+		return nil, fmt.Errorf("failed to pause deployment before the delta: %w", err)
+	}
+	go g.runUploads(args.ContractID, jobs, uploadDelta)
+	return map[string]interface{}{"status": "started", "uploads": len(jobs)}, nil
+}
+
+// deploymentTransferCancelHandler drops the live snapshots of a deployment's
+// zmount disks (all of them, or the named ones): for a live transfer that is not
+// going on. The VM is not touched.
+func (g *ZosAPI) deploymentTransferCancelHandler(ctx context.Context, payload []byte) (interface{}, error) {
+	var args struct {
+		ContractID uint64           `json:"contract_id"`
+		Workloads  []gridtypes.Name `json:"workloads,omitempty"`
+	}
+	if err := json.Unmarshal(payload, &args); err != nil {
+		return nil, err
+	}
+	twin, err := g.ownerOfContract(ctx, args.ContractID)
+	if err != nil {
+		return nil, err
+	}
+	if err := g.authorizeMigration(ctx, twin); err != nil {
+		return nil, err
+	}
+	deployment, err := g.provisionStub.Get(ctx, twin, args.ContractID)
+	if err != nil {
+		return nil, err
+	}
+	named := map[gridtypes.Name]bool{}
+	for _, n := range args.Workloads {
+		named[n] = true
+	}
+	dropped := 0
+	for _, wl := range deployment.Workloads {
+		if wl.Type != zos.ZMountType || (len(named) > 0 && !named[wl.Name]) {
+			continue
+		}
+		id, err := deployment.Get(wl.Name)
+		if err != nil {
+			return nil, err
+		}
+		if err := g.storageStub.DiskLiveDrop(ctx, id.ID.String()); err != nil {
+			return nil, fmt.Errorf("drop the live snapshot of %q: %w", wl.Name, err)
+		}
+		dropped++
+	}
+	return map[string]interface{}{"dropped": dropped}, nil
+}
+
+// how runUploads sends a zmount disk
+type uploadMode int
+
+const (
+	uploadFull  uploadMode = iota // the whole disk (the VM is paused)
+	uploadLive                    // a snapshot of it, the VM running
+	uploadDelta                   // what changed since the snapshot (the VM is paused)
+)
 
 // deploymentPrepareHandler stages a deployment on this node without starting the
 // zmachine: it provisions the network + zmount(s) (and skips the VM), then pulls
@@ -316,13 +415,20 @@ func resolveTransferJobs(dl *gridtypes.Deployment, items []transferItem) ([]tran
 
 // runUploads streams each job's bytes to its URL (zmount raw disk, or zmachine
 // rootfs). Runs detached from any request context; progress is logged.
-func (g *ZosAPI) runUploads(contractID uint64, jobs []transferJob) {
+func (g *ZosAPI) runUploads(contractID uint64, jobs []transferJob, mode uploadMode) {
 	ctx := context.Background()
 	for _, j := range jobs {
 		var err error
 		switch j.typ {
 		case zos.ZMountType:
-			err = g.storageStub.DiskUploadCompressed(ctx, j.id, j.url, j.compression)
+			switch mode {
+			case uploadLive:
+				err = g.storageStub.DiskLiveUpload(ctx, j.id, j.url, j.compression)
+			case uploadDelta:
+				err = g.storageStub.DiskDeltaUpload(ctx, j.id, j.url, j.compression)
+			default:
+				err = g.storageStub.DiskUploadCompressed(ctx, j.id, j.url, j.compression)
+			}
 		default: // zmachine (light) rootfs
 			err = g.storageStub.VolumeUploadCompressed(ctx, rootfsVolumePrefix+j.id, j.url, j.compression)
 		}

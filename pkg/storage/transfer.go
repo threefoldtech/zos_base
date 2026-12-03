@@ -110,3 +110,43 @@ func (s *Module) VolumeDownloadCompressed(name string, size gridtypes.Unit, url 
 	log.Info().Str("name", name).Str("path", vol.Path).Str("compression", compression).Msg("downloading volume")
 	return storagetransfer.DownloadDirCompressed(vol.Path, url, c)
 }
+
+// DiskLiveUpload takes a live snapshot of vdisk `id` (an instant reflink copy)
+// and uploads it to url, encoded as `compression` names, while the VM keeps
+// running. The snapshot stays for DiskDeltaUpload or DiskLiveDrop.
+func (s *Module) DiskLiveUpload(id string, url string, compression string) error {
+	c, err := storagetransfer.ParseCompression(compression)
+	if err != nil {
+		return err
+	}
+	disk, err := s.DiskLookup(id)
+	if err != nil {
+		return errors.Wrapf(err, "failed to lookup disk '%s'", id)
+	}
+	log.Info().Str("id", id).Str("path", disk.Path).Str("compression", compression).Msg("live upload of disk")
+	return storagetransfer.UploadLive(disk.Path, url, c)
+}
+
+// DiskDeltaUpload uploads what changed in vdisk `id` since its live snapshot,
+// then drops the snapshot. The VM must be paused.
+func (s *Module) DiskDeltaUpload(id string, url string, compression string) error {
+	c, err := storagetransfer.ParseCompression(compression)
+	if err != nil {
+		return err
+	}
+	disk, err := s.DiskLookup(id)
+	if err != nil {
+		return errors.Wrapf(err, "failed to lookup disk '%s'", id)
+	}
+	log.Info().Str("id", id).Str("path", disk.Path).Str("compression", compression).Msg("delta upload of disk")
+	return storagetransfer.UploadDelta(disk.Path, url, c)
+}
+
+// DiskLiveDrop removes the live snapshot of vdisk `id`, if there is one.
+func (s *Module) DiskLiveDrop(id string) error {
+	disk, err := s.DiskLookup(id)
+	if err != nil {
+		return errors.Wrapf(err, "failed to lookup disk '%s'", id)
+	}
+	return storagetransfer.DropSnapshot(disk.Path)
+}

@@ -135,6 +135,46 @@ func (n *NodeClient) DeploymentTransfer(ctx context.Context, contractID uint64, 
 	return n.bus.Call(ctx, n.nodeTwin, cmd, in, nil)
 }
 
+// DeploymentTransferLive starts a live transfer: the node uploads an instant
+// snapshot of each given zmount disk while the VM keeps running. Disks only; a
+// node without live transfers pauses the deployment and copies it whole (it
+// ignores the field), so a caller should check the objects it gets.
+func (n *NodeClient) DeploymentTransferLive(ctx context.Context, contractID uint64, uploads []TransferItem) error {
+	const cmd = "zos.deployment.transfer"
+	in := args{
+		"contract_id": contractID,
+		"uploads":     uploads,
+		"live":        true,
+	}
+
+	return n.bus.Call(ctx, n.nodeTwin, cmd, in, nil)
+}
+
+// DeploymentTransferDelta ends a live transfer: the node pauses the deployment
+// and uploads, for each zmount disk, what changed since its live snapshot (a
+// delta, see storagetransfer.WriteDelta), and a VM's rootfs whole.
+func (n *NodeClient) DeploymentTransferDelta(ctx context.Context, contractID uint64, uploads []TransferItem) error {
+	const cmd = "zos.deployment.transfer_delta"
+	in := args{
+		"contract_id": contractID,
+		"uploads":     uploads,
+	}
+
+	return n.bus.Call(ctx, n.nodeTwin, cmd, in, nil)
+}
+
+// DeploymentTransferCancel drops the live snapshots of the deployment's zmount
+// disks (all, or the named ones), for a live transfer that is not going on.
+func (n *NodeClient) DeploymentTransferCancel(ctx context.Context, contractID uint64, workloads []gridtypes.Name) error {
+	const cmd = "zos.deployment.transfer_cancel"
+	in := args{
+		"contract_id": contractID,
+		"workloads":   workloads,
+	}
+
+	return n.bus.Call(ctx, n.nodeTwin, cmd, in, nil)
+}
+
 // DeploymentPrepare asks the (new) node to stage the deployment without starting
 // the zmachine (provision network + zmount(s)) and to pull each listed workload's
 // bytes from the provided presigned S3 URLs into the new zmount disk / rootfs
