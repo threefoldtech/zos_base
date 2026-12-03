@@ -28,8 +28,9 @@ func NewClient(unix string) *Client {
 	httpClient := retryablehttp.NewClient()
 	httpClient.RetryMax = 5
 	httpClient.HTTPClient.Transport = &http.Transport{
-		Dial: func(network, _ string) (net.Conn, error) {
-			return net.Dial("unix", unix)
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", unix)
 		},
 	}
 	client := Client{

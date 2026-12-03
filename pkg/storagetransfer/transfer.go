@@ -195,8 +195,8 @@ func writeTar(w io.Writer, dir string) error {
 		// preserve device numbers for char/block devices (e.g. overlay whiteouts)
 		if st, ok := info.Sys().(*syscall.Stat_t); ok &&
 			(info.Mode()&os.ModeCharDevice != 0 || info.Mode()&os.ModeDevice != 0) {
-			hdr.Devmajor = int64(unixMajor(uint64(st.Rdev)))
-			hdr.Devminor = int64(unixMinor(uint64(st.Rdev)))
+			hdr.Devmajor = int64(unixMajor(st.Rdev))
+			hdr.Devminor = int64(unixMinor(st.Rdev))
 		}
 
 		if err := tw.WriteHeader(hdr); err != nil {
