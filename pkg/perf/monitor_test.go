@@ -270,3 +270,23 @@ func TestPerformanceMonitor_Run(t *testing.T) {
 		pm.scheduler.Stop()
 	})
 }
+
+func TestRunTaskRecoversPanic(t *testing.T) {
+	// zbus stubs panic on transport errors (e.g. context deadline exceeded);
+	// such a panic must become a task error instead of crashing the daemon.
+	task := &MockTask{
+		id: "panicky",
+		runFunc: func(ctx context.Context) (interface{}, error) {
+			panic(context.DeadlineExceeded)
+		},
+	}
+
+	pm := &PerformanceMonitor{}
+	var err error
+	require.NotPanics(t, func() {
+		err = pm.runTask(context.Background(), task)
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "panicked")
+	assert.Contains(t, err.Error(), "context deadline exceeded")
+}

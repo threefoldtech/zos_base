@@ -31,15 +31,57 @@ func (f *FListInfo) IsContainer() bool {
 	return len(f.ImagePath) == 0
 }
 
+// cleanupTimeout bounds best-effort cleanup calls (unmount, delete) so a node
+// with stalled IO cannot block the check forever.
+const cleanupTimeout = 1 * time.Minute
+
+// guard runs a zbus stub call and turns a panic into an error. Generated stubs
+// panic when the request itself fails (for example on context deadline
+// exceeded), which happens on nodes with stalled disks.
+func guard(fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("zbus call failed: %v", r)
+		}
+	}()
+	return fn()
+}
+
 // vmCheck deploys a test VM, waits, then decommissions it
-func vmCheck(ctx context.Context) []error {
-	var errs []error
+func vmCheck(ctx context.Context) (errs []error) {
+	defer func() {
+		if len(errs) == 0 {
+			// All checks passed, delete the flag if it was set
+			if err := app.DeleteFlag(app.VMTestFailed); err != nil {
+				log.Error().Err(err).Msg("failed to delete VM test failed flag")
+			}
+			return
+		}
+		if err := app.SetFlag(app.VMTestFailed); err != nil {
+			log.Error().Err(err).Msg("failed to set VM test failed flag")
+		}
+	}()
 
 	log.Debug().Msg("starting VM health check")
 
 	cl := perf.MustGetZbusClient(ctx)
 	vmd := stubs.NewVMModuleStub(cl)
 	flist := stubs.NewFlisterStub(cl)
+
+	// mount mounts an flist. If the mount fails (including a timeout, after
+	// which flistd may still finish the mount), it tries to unmount so no
+	// mount is leaked. On success the caller must call unmount.
+	mount := func(ctx context.Context, id, url string, opts pkg.MountOptions) (path string, err error) {
+		err = guard(func() error {
+			var err error
+			path, err = flist.Mount(ctx, id, url, opts)
+			return err
+		})
+		if err != nil {
+			unmount(flist, id)
+		}
+		return path, err
+	}
 
 	// Create a test VM ID
 	vmID := fmt.Sprintf("healthcheck-vm-%d", time.Now().Unix())
@@ -55,60 +97,32 @@ func vmCheck(ctx context.Context) []error {
 	env := environment.MustGet()
 	cloudContainerFlist, err := url.JoinPath(env.HubURL, "tf-autobuilder", "cloud-container-9dba60e.flist")
 	if err != nil {
-		errs = append(errs, errors.Wrap(err, "failed to construct cloud-container flist url"))
-		if err := app.SetFlag(app.VMTestFailed); err != nil {
-			log.Error().Err(err).Msg("failed to set VM test failed flag")
-		}
-		return errs
+		return append(errs, errors.Wrap(err, "failed to construct cloud-container flist url"))
 	}
 
 	cloudImageID := fmt.Sprintf("healthcheck-cloud-%d", time.Now().Unix())
-	cloudImage, err := flist.Mount(deployCtx, cloudImageID, cloudContainerFlist, pkg.ReadOnlyMountOptions)
+	cloudImage, err := mount(deployCtx, cloudImageID, cloudContainerFlist, pkg.ReadOnlyMountOptions)
 	if err != nil {
-		errs = append(errs, errors.Wrap(err, "failed to mount cloud container base image"))
-		if err := app.SetFlag(app.VMTestFailed); err != nil {
-			log.Error().Err(err).Msg("failed to set VM test failed flag")
-		}
-		return errs
+		return append(errs, errors.Wrap(err, "failed to mount cloud container base image"))
 	}
-
-	// Ensure we unmount the cloud image when done
-	defer func() {
-		if unmountErr := flist.Unmount(context.Background(), cloudImageID); unmountErr != nil {
-			log.Error().Err(unmountErr).Str("id", cloudImageID).Msg("failed to unmount cloud image")
-		}
-	}()
+	defer unmount(flist, cloudImageID)
 
 	// Mount the flist to inspect its contents
 	log.Debug().Str("flist", flistURL).Msg("mounting flist")
-	mountPath, err := flist.Mount(deployCtx, vmID, flistURL, pkg.MountOptions{
+	mountPath, err := mount(deployCtx, vmID, flistURL, pkg.MountOptions{
 		ReadOnly: true,
 	})
 	if err != nil {
-		errs = append(errs, errors.Wrap(err, "failed to mount flist"))
-		if err := app.SetFlag(app.VMTestFailed); err != nil {
-			log.Error().Err(err).Msg("failed to set VM test failed flag")
-		}
-		return errs
+		return append(errs, errors.Wrap(err, "failed to mount flist"))
 	}
-
-	// Ensure we unmount the flist when done
-	defer func() {
-		if unmountErr := flist.Unmount(context.Background(), vmID); unmountErr != nil {
-			log.Error().Err(unmountErr).Str("vm_id", vmID).Msg("failed to unmount flist")
-		}
-	}()
+	defer unmount(flist, vmID)
 
 	log.Debug().Str("mount_path", mountPath).Msg("flist mounted successfully")
 
 	// Get flist info (kernel, initrd, image paths)
 	flistInfo, err := getFlistInfo(mountPath)
 	if err != nil {
-		errs = append(errs, errors.Wrap(err, "failed to get flist info"))
-		if err := app.SetFlag(app.VMTestFailed); err != nil {
-			log.Error().Err(err).Msg("failed to set VM test failed flag")
-		}
-		return errs
+		return append(errs, errors.Wrap(err, "failed to get flist info"))
 	}
 
 	log.Debug().
@@ -162,13 +176,17 @@ func vmCheck(ctx context.Context) []error {
 	log.Debug().Str("vm_id", vmID).Str("boot_path", vmConfig.Boot.Path).Msg("deploying VM")
 
 	// Deploy the VM
-	machineInfo, err := vmd.Run(deployCtx, vmConfig)
+	var machineInfo pkg.MachineInfo
+	err = guard(func() error {
+		var err error
+		machineInfo, err = vmd.Run(deployCtx, vmConfig)
+		return err
+	})
 	if err != nil {
-		errs = append(errs, errors.Wrap(err, "failed to deploy VM"))
-		if err := app.SetFlag(app.VMTestFailed); err != nil {
-			log.Error().Err(err).Msg("failed to set VM test failed flag")
-		}
-		return errs
+		// the VM may still have been (partially) created, e.g. when the call
+		// timed out, so try to remove it
+		deleteVM(vmd, vmID)
+		return append(errs, errors.Wrap(err, "failed to deploy VM"))
 	}
 
 	log.Debug().
@@ -176,31 +194,49 @@ func vmCheck(ctx context.Context) []error {
 		Str("console_url", machineInfo.ConsoleURL).
 		Msg("test VM deployed successfully")
 
-	// Wait 2 minutes to let the VM run
-	time.Sleep(30 * time.Second)
+	// Let the VM run for a while, but stop early if the task is cancelled
+	select {
+	case <-time.After(30 * time.Second):
+	case <-ctx.Done():
+	}
 
 	// Decommission the VM
 	log.Debug().Str("vm_id", vmID).Msg("decommissioning test VM")
 
-	decommissionCtx, cancelDecommission := context.WithTimeout(ctx, 1*time.Minute)
+	decommissionCtx, cancelDecommission := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancelDecommission()
 
-	if err := vmd.Delete(decommissionCtx, vmID); err != nil {
-		errs = append(errs, errors.Wrap(err, "failed to decommission VM"))
-		if err := app.SetFlag(app.VMTestFailed); err != nil {
-			log.Error().Err(err).Msg("failed to set VM test failed flag")
-		}
-		return errs
+	if err := guard(func() error { return vmd.Delete(decommissionCtx, vmID) }); err != nil {
+		return append(errs, errors.Wrap(err, "failed to decommission VM"))
+	}
+
+	if err := ctx.Err(); err != nil {
+		return append(errs, errors.Wrap(err, "VM check cancelled"))
 	}
 
 	log.Debug().Str("vm_id", vmID).Msg("test VM decommissioned successfully")
 
-	// All checks passed, delete the flag if it was set
-	if err := app.DeleteFlag(app.VMTestFailed); err != nil {
-		log.Error().Err(err).Msg("failed to delete VM test failed flag")
-	}
-
 	return errs
+}
+
+// unmount is a best-effort, time-bounded unmount of a health check flist.
+func unmount(flist *stubs.FlisterStub, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+
+	if err := guard(func() error { return flist.Unmount(ctx, id) }); err != nil {
+		log.Error().Err(err).Str("id", id).Msg("failed to unmount health check flist")
+	}
+}
+
+// deleteVM is a best-effort, time-bounded removal of the health check VM.
+func deleteVM(vmd *stubs.VMModuleStub, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+
+	if err := guard(func() error { return vmd.Delete(ctx, id) }); err != nil {
+		log.Debug().Err(err).Str("vm_id", id).Msg("failed to clean up health check VM")
+	}
 }
 
 // getFlistInfo inspects a mounted flist and extracts kernel, initrd, and image paths
