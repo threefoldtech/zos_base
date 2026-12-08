@@ -40,6 +40,17 @@ const (
 	defaultHubCallTimeout = 20 * time.Second
 )
 
+// limits for downloading flists (and their md5) from the hub. Variables so
+// tests can shorten them.
+var (
+	hubDialTimeout           = 30 * time.Second
+	hubTLSHandshakeTimeout   = 15 * time.Second
+	hubResponseHeaderTimeout = 30 * time.Second
+	// hubDownloadTimeout bounds a whole download, including retries and
+	// reading the body
+	hubDownloadTimeout = 5 * time.Minute
+)
+
 var (
 	// ErrAlreadyMounted is returned when checking if a path has already
 	// something mounted on it
@@ -629,15 +640,11 @@ func (f *flistModule) FlistHash(url string) (string, error) {
 	if kernel.GetParams().IsLight() {
 		nsName = ""
 	}
-	resp, con, err := f.downloadInNamespace(nsName, md5URL)
+	resp, cleanup, err := f.downloadInNamespace(nsName, md5URL)
 	if err != nil {
 		return "", errors.Wrapf(err, "failed to get flist hash from '%s'", md5URL)
 	}
-
-	defer func() {
-		resp.Body.Close()
-		con.Close()
-	}()
+	defer cleanup()
 
 	if resp.StatusCode == http.StatusNotFound {
 		return "", ErrHashNotSupported
@@ -672,17 +679,11 @@ func (f *flistModule) downloadFlist(url, namespace string) (Hash, Path, error) {
 
 	// we don't have the flist locally yet, let's download it
 
-	resp, con, err := f.downloadInNamespace(namespace, url)
+	resp, cleanup, err := f.downloadInNamespace(namespace, url)
 	if err != nil {
 		return "", "", err
 	}
-
-	defer func() {
-		resp.Body.Close()
-		if con != nil {
-			con.Close()
-		}
-	}()
+	defer cleanup()
 
 	if resp.StatusCode != 200 {
 		return "", "", fmt.Errorf("fail to download flist: %v", resp.Status)
@@ -724,42 +725,64 @@ func (f *flistModule) saveFlist(r io.Reader) (Hash, Path, error) {
 
 var _ pkg.Flister = (*flistModule)(nil)
 
-func (f *flistModule) downloadInNamespace(name, u string) (resp *http.Response, con net.Conn, err error) {
-
+// downloadInNamespace performs a GET of u from inside the given network
+// namespace ("" means the current one). On success the caller must call
+// cleanup once done reading resp.Body.
+//
+// Every stage of the download is bounded: flistd serves requests with a single
+// zbus worker by default, so a download stuck on a stalled hub connection used
+// to block every flist mount (and therefore every deployment) on the node.
+func (f *flistModule) downloadInNamespace(name, u string) (resp *http.Response, cleanup func(), err error) {
 	namespace, err := f.commander.GetNamespace(name)
 	if err != nil {
-		return resp, con, errors.Wrapf(err, "failed to get namespace %s", name)
+		return nil, nil, errors.Wrapf(err, "failed to get namespace %s", name)
 	}
 
-	run := func(_ ns.NetNS) error {
-		hostPort, err := parseURL(u)
-		if err != nil {
-			return err
-		}
+	// the deadline covers connecting, retries, and reading the body
+	ctx, cancel := context.WithTimeout(context.Background(), hubDownloadTimeout)
 
-		con, err = net.Dial("tcp", hostPort)
-		if err != nil {
-			return errors.Wrap(err, "failed to start tcp connection")
-		}
-
-		cl := retryablehttp.NewClient()
-		cl.HTTPClient.Transport = &http.Transport{
-			DisableKeepAlives: true,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: hubDialTimeout}
+	cl := retryablehttp.NewClient()
+	cl.RetryMax = 5
+	cl.HTTPClient.Transport = &http.Transport{
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   hubTLSHandshakeTimeout,
+		ResponseHeaderTimeout: hubResponseHeaderTimeout,
+		// dial a fresh connection for every attempt, from inside the namespace
+		DialContext: func(ctx context.Context, network, addr string) (con net.Conn, err error) {
+			dial := func(_ ns.NetNS) error {
+				con, err = dialer.DialContext(ctx, network, addr)
+				return err
+			}
+			if namespace != nil {
+				if nsErr := namespace.Do(dial); nsErr != nil {
+					return nil, errors.Wrap(nsErr, "failed to start tcp connection")
+				}
 				return con, nil
-			},
-		}
-		cl.RetryMax = 5
+			}
+			if err := dial(nil); err != nil {
+				return nil, errors.Wrap(err, "failed to start tcp connection")
+			}
+			return con, nil
+		},
+	}
 
-		resp, err = cl.Get(u)
-		return err
+	req, err := retryablehttp.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		cancel()
+		return nil, nil, err
 	}
-	if namespace != nil {
-		err = namespace.Do(run)
-	} else {
-		err = run(nil)
+
+	resp, err = cl.Do(req)
+	if err != nil {
+		cancel()
+		return nil, nil, err
 	}
-	return resp, con, err
+
+	return resp, func() {
+		resp.Body.Close()
+		cancel()
+	}, nil
 }
 
 func parseURL(u string) (hostPort string, err error) {
