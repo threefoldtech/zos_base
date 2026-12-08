@@ -53,7 +53,7 @@ func (t *provisionTestTask) Run(ctx context.Context) (interface{}, error) {
 		errs := vmCheck(ctx)
 		result = errorsToStrings(errs)
 
-		if err := zui.PushErrors(ctx, "vm", result); err != nil {
+		if err := guard(func() error { return zui.PushErrors(ctx, "vm", result) }); err != nil {
 			return err
 		}
 
@@ -69,11 +69,13 @@ func (t *provisionTestTask) Run(ctx context.Context) (interface{}, error) {
 	}
 
 	bo := backoff.NewExponentialBackOff()
-	bo.InitialInterval = 3 * time.Minute
-	bo.MaxInterval = 30 * time.Second
+	// start at 30s and back off up to 3m between attempts, so a node that is
+	// already struggling is not hit with a new VM deployment every 30s
+	bo.InitialInterval = 30 * time.Second
+	bo.MaxInterval = 3 * time.Minute
 	bo.MaxElapsedTime = 10 * time.Minute
 
-	_ = backoff.RetryNotify(op, bo, notify)
+	_ = backoff.RetryNotify(op, backoff.WithContext(bo, ctx), notify)
 
 	return result, nil
 }

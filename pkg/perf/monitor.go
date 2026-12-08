@@ -2,7 +2,9 @@ package perf
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-co-op/gocron"
@@ -51,6 +53,25 @@ func (pm *PerformanceMonitor) AddTask(task Task) {
 	pm.tasks = append(pm.tasks, task)
 }
 
+// safeRun runs the task, converting a panic into an error. Tasks run inside
+// the hosting daemon (noded), and zbus stubs panic on transport errors such
+// as a context timeout, so without this a single slow check takes the whole
+// daemon down.
+func safeRun(ctx context.Context, task Task) (res interface{}, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error().
+				Str("task", task.ID()).
+				Str("panic", fmt.Sprint(r)).
+				Bytes("stack", debug.Stack()).
+				Msg("perf task panicked")
+			err = fmt.Errorf("task panicked: %v", r)
+		}
+	}()
+
+	return task.Run(ctx)
+}
+
 // runTask runs the task and store its result
 func (pm *PerformanceMonitor) runTask(ctx context.Context, task Task) error {
 	if task.Jitter() != 0 {
@@ -58,7 +79,7 @@ func (pm *PerformanceMonitor) runTask(ctx context.Context, task Task) error {
 		time.Sleep(sleepInterval)
 	}
 
-	res, err := task.Run(ctx)
+	res, err := safeRun(ctx, task)
 	if err != nil {
 		return errors.Wrapf(err, "failed to run task: %s", task.ID())
 	}
